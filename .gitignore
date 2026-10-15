@@ -1,0 +1,12 @@
+node_modules/
+auth_info/
+.env
+.env.*
+!.env.example
+credentials*.json
+*service-account*.json
+*service_account*.json
+*.pem
+*.key
+*.log
+coverage/
