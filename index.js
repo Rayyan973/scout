@@ -1,165 +1,189 @@
-// ============================================================
-// index.js — Entry point. Run this with: node index.js
-// ============================================================
-// This file starts the WhatsApp connection and wires together
-// the three main pieces:
-//   1. Baileys  — connects to WhatsApp Web
-//   2. sheets.js — reads/writes Google Sheets
-//   3. agent.js  — uses Claude AI to infer branch
-// ============================================================
-
-const { makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys')
-const { Boom } = require('@hapi/boom')
-const { appendMember, memberExists, updateMemberBranch } = require('./sheets')
+const { createPrivateKey } = require('node:crypto')
+const baileys = require('@whiskeysockets/baileys')
+const qrCode = require('qrcode-terminal')
+const { recordMember, updateMemberBranch, retryRead } = require('./sheets')
 const { inferBranch } = require('./agent')
 
-// This function is the heart of the app.
-// It creates a WhatsApp connection and sets up event listeners.
-async function startBot() {
-  // --- AUTH STATE ---
-  // Baileys saves your login session to a folder called "auth_info".
-  // This means you only need to scan the QR code ONCE.
-  // After that, the session is loaded from disk automatically.
-  const { state, saveCreds } = await useMultiFileAuthState('auth_info')
+function checkConfig() {
+  const required = ['SHEET_ID', 'GOOGLE_SERVICE_ACCOUNT_EMAIL', 'GOOGLE_PRIVATE_KEY']
+  if (process.env.ENABLE_ENRICHMENT === 'true') required.push('ANTHROPIC_API_KEY')
+  for (const key of required) {
+    if (!process.env[key]?.trim()) throw new Error('Missing ' + key)
+  }
 
-  // --- CREATE THE SOCKET ---
-  // "Socket" here means the live connection to WhatsApp's servers.
-  // Think of it like opening WhatsApp Web in a browser tab.
-  const sock = makeWASocket({
-    auth: state,
-    // This tells Baileys not to print every single message to the console.
-    // Set to true if you want verbose debug output.
-    printQRInTerminal: true,
-  })
-
-  // --- SAVE CREDENTIALS WHENEVER THEY CHANGE ---
-  // WhatsApp rotates its session keys periodically.
-  // This listener makes sure the new keys get saved to disk.
-  sock.ev.on('creds.update', saveCreds)
-
-  // --- HANDLE CONNECTION CHANGES ---
-  // This fires when the connection opens, closes, or errors.
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update
-
-    if (qr) {
-      // A QR code is shown in the terminal when the app first runs.
-      // Open WhatsApp on your phone → Linked Devices → Link a Device → scan it.
-      console.log('\n📱 Scan the QR code above with WhatsApp to log in.\n')
-    }
-
-    if (connection === 'close') {
-      // Figure out WHY it disconnected.
-      const reason = new Boom(lastDisconnect?.error)?.output?.statusCode
-
-      if (reason === DisconnectReason.loggedOut) {
-        // The account was logged out (e.g. manually unlinked from phone).
-        // Delete the auth_info folder and restart to re-scan QR.
-        console.error('❌ Logged out. Delete the auth_info folder and restart.')
-      } else {
-        // Any other disconnect (network blip, timeout, etc.) — just reconnect.
-        console.log('🔄 Connection closed. Reconnecting...')
-        startBot()
-      }
-    }
-
-    if (connection === 'open') {
-      console.log('✅ Connected to WhatsApp!')
-    }
-  })
-
-  // --- THE MAIN EVENT LISTENER ---
-  // This fires whenever someone joins or leaves a group.
-  // event.action can be: 'add', 'remove', 'promote', 'demote'
-  sock.ev.on('group-participants.update', async (event) => {
-    // We only care about people joining ('add'), not leaving
-    if (event.action !== 'add') return
-
-    console.log(`\n👥 New member(s) detected in group: ${event.id}`)
-
-    // Fetch the group's metadata so we can get its name
-    // (group ID looks like: 1234567890-1234567890@g.us)
-    let groupMeta
-    try {
-      groupMeta = await sock.groupMetadata(event.id)
-    } catch (err) {
-      console.error('Could not fetch group metadata:', err.message)
-      return
-    }
-
-    const groupName = groupMeta.subject // e.g. "CBIT Students 2024"
-
-    // Loop through all the participants who just joined
-    // (Usually just one person, but could be multiple if an admin added several)
-    for (const participantJid of event.participants) {
-      // A JID (Jabber ID) looks like: "919876543210@s.whatsapp.net"
-      // We extract just the phone number part
-      const phone = participantJid.split('@')[0]
-
-      // Try to get the person's display name from WhatsApp
-      // This often fails or returns null — that's okay
-      let displayName = null
-      try {
-        const contact = sock.store?.contacts?.[participantJid]
-        displayName = contact?.name || contact?.notify || null
-      } catch {
-        // No name available — we'll just leave it blank
-      }
-
-      console.log(`  ➕ New member: ${displayName || '(no name)'} | Phone: ${phone} | Group: ${groupName}`)
-
-      // Check if this person is already in the sheet
-      // (They might be in one college group and one common group — don't duplicate)
-      const alreadyExists = await memberExists(phone)
-      if (alreadyExists) {
-        console.log(`  ℹ️  Already in sheet, skipping.`)
-        continue
-      }
-
-      // --- STEP 1: Write the basic data to the sheet immediately ---
-      await appendMember({
-        phone,
-        name: displayName || '',
-        group: groupName,
-        branch: '',           // will be filled in by the AI agent
-        confidence: '',
-        verified: '❔',
-        dateJoined: new Date().toLocaleDateString('en-IN'),
-      })
-
-      // --- STEP 2: Run the AI enrichment agent in the background ---
-      // We don't await this — it runs separately so the bot doesn't
-      // slow down while waiting for the AI to finish searching.
-      enrichMemberBranch(phone, displayName, groupName)
-    }
-  })
+  if (!/^[\w-]+$/.test(process.env.SHEET_ID)) throw new Error('Invalid SHEET_ID')
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)) {
+    throw new Error('Invalid GOOGLE_SERVICE_ACCOUNT_EMAIL')
+  }
+  try {
+    const key = createPrivateKey(process.env.GOOGLE_PRIVATE_KEY.replace(/\\n/g, '\n'))
+    if (key.asymmetricKeyType !== 'rsa') throw new Error()
+  } catch {
+    throw new Error('Invalid GOOGLE_PRIVATE_KEY')
+  }
 }
 
-// This function calls the AI agent and then updates the sheet with the result.
-// It's separate so it can run asynchronously (in the background).
+function rememberContacts(names, contacts) {
+  if (!Array.isArray(contacts)) return
+  for (const contact of contacts) {
+    const name = [contact?.notify, contact?.name].find(value => typeof value === 'string' && value.trim())?.trim()
+    if (!name) continue
+    for (const id of [contact.id, contact.jid, contact.lid]) {
+      if (id) names.set(id, name)
+    }
+  }
+}
+
+function getParticipant(participant, group, names) {
+  const id = typeof participant === 'string' ? participant : participant?.id
+  if (typeof id !== 'string' || !id) return null
+
+  const participants = Array.isArray(group.participants) ? group.participants : []
+  const contact = participants.find(p => p?.id === id || p?.lid === id || p?.jid === id)
+  // Only use a linked phone JID. The digits in an @lid address aren't a phone.
+  const ids = [id, participant?.jid, participant?.phoneNumber, contact?.jid, contact?.id, contact?.phoneNumber]
+  for (const jid of ids) {
+    if (typeof jid !== 'string') continue
+    const match = jid.match(/^([1-9]\d{5,14})(?::\d+)?@s\.whatsapp\.net$/)
+    if (!match) continue
+
+    const phone = match[1]
+    const name = names.get(id) || names.get(jid) || names.get(phone + '@s.whatsapp.net') ||
+      names.get(contact?.lid) || participant?.notify || contact?.notify || participant?.name || contact?.name || ''
+    return { phone, name: typeof name === 'string' ? name.trim() : '' }
+  }
+  return null
+}
+
 async function enrichMemberBranch(phone, name, groupName) {
-  // Only attempt enrichment if we have at least a name to search with
-  if (!name || name.trim() === '') {
-    console.log(`  ⚠️  No name available for ${phone}, skipping AI enrichment.`)
+  try {
+    const result = await inferBranch(name, groupName)
+    await updateMemberBranch(phone, result.branch || '', result.confidence || 'UNRESOLVED', result.source || '')
+  } catch {
+    console.error('Branch lookup or update failed. Check the provider and sheet.')
+  }
+}
+
+async function handleJoin(sock, names, event) {
+  if (event?.action !== 'add' || !Array.isArray(event.participants) || !event.participants.length) return
+  if (typeof event.id !== 'string' || !event.id.endsWith('@g.us')) return
+
+  const dateJoined = new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })
+  let group
+  try {
+    group = await retryRead(() => sock.groupMetadata(event.id))
+    if (typeof group?.subject !== 'string' || !group.subject.trim()) throw new Error()
+  } catch {
+    console.error('Could not load group metadata. Check the connection.')
     return
   }
 
-  console.log(`  🤖 Running AI enrichment for ${name}...`)
+  for (const participant of event.participants) {
+    try {
+      const member = getParticipant(participant, group, names)
+      if (!member) {
+        console.warn('Skipped a participant without a phone address.')
+        continue
+      }
 
-  try {
-    const result = await inferBranch(name, groupName)
+      const { phone, name } = member
+      const added = await recordMember({
+        phone, name, group: group.subject, dateJoined,
+        branch: '', confidence: '', verified: '❔'
+      })
+      if (!added) continue
+      console.log('Member added.')
 
-    if (result.branch) {
-      console.log(`  ✅ Branch found: ${result.branch} (${result.confidence}) — ${result.source}`)
-      await updateMemberBranch(phone, result.branch, result.confidence, result.source)
-    } else {
-      console.log(`  ➖ No branch found for ${name}`)
-      await updateMemberBranch(phone, '', 'UNRESOLVED', '')
+      if (name && process.env.ENABLE_ENRICHMENT === 'true') {
+        void enrichMemberBranch(phone, name, group.subject)
+      }
+    } catch {
+      console.error('Could not record member. Check sheet access, headers and existing rows before replay.')
     }
-  } catch (err) {
-    console.error(`  ❌ AI enrichment failed for ${name}:`, err.message)
   }
 }
 
-// --- START THE BOT ---
-startBot()
+async function startBot(whatsapp = baileys) {
+  const { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG } = whatsapp
+  const { state, saveCreds } = await useMultiFileAuthState('auth_info')
+  const names = new Map()
+  let delay = 1000
+
+  function reconnect() {
+    console.log('Connection closed. Reconnecting...')
+    setTimeout(() => {
+      try {
+        connect()
+      } catch {
+        reconnect()
+      }
+    }, delay)
+    delay = Math.min(30000, delay * 2)
+  }
+
+  function connect() {
+    const logger = DEFAULT_CONNECTION_CONFIG.logger.child({}, { level: 'silent' })
+    const sock = makeWASocket({ auth: state, logger })
+    const events = sock.ev
+    let closed = false
+
+    events.on('creds.update', async () => {
+      try {
+        await saveCreds()
+      } catch {
+        console.error('Could not save the session. Check auth_info permissions.')
+      }
+    })
+
+    events.on('messaging-history.set', data => rememberContacts(names, data.contacts))
+    events.on('contacts.upsert', contacts => rememberContacts(names, contacts))
+    events.on('contacts.update', contacts => rememberContacts(names, contacts))
+    events.on('group-participants.update', event => {
+      if (!closed) return handleJoin(sock, names, event)
+    })
+
+    events.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+      if (closed) return
+      if (qr) {
+        if (process.stdout.isTTY) {
+          console.log('Scan this QR in WhatsApp under Linked Devices.')
+          qrCode.generate(qr, { small: true })
+        } else {
+          console.error('Start the bot in an interactive terminal to scan the login QR.')
+        }
+      }
+      if (connection === 'open') {
+        console.log('Connected to WhatsApp!')
+        delay = 1000
+      }
+      if (connection !== 'close') return
+      closed = true
+
+      const reason = lastDisconnect?.error?.output?.statusCode
+      if (reason === DisconnectReason.loggedOut || reason === DisconnectReason.connectionReplaced) {
+        console.error('Session logged out or replaced. Check linked devices before restarting.')
+        process.exitCode = 1
+        return
+      }
+      reconnect()
+    })
+  }
+
+  connect()
+}
+
+if (require.main === module) {
+  process.umask(0o077)
+  try {
+    checkConfig()
+    startBot().catch(() => {
+      console.error('Could not start WhatsApp. Check session access and connectivity.')
+      process.exitCode = 1
+    })
+  } catch (err) {
+    console.error(err.message)
+    process.exitCode = 1
+  }
+}
+
+module.exports = { startBot, handleJoin }
