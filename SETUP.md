@@ -1,199 +1,97 @@
-# WhatsApp Community Tracker — Complete Setup Guide
+# Set up WhatsApp Community Tracker
 
-## What This Does
+Use a dedicated account in groups whose members have agreed to tracking. The bot watches **all** groups on the linked account. Restrict sheet access, set a retention period and arrange manual removal of expired records. Review the optional search settings separately.
 
-This bot:
-1. Connects to WhatsApp using your phone (or a linked device)
-2. Watches all your groups for new members joining
-3. Immediately logs them to Google Sheets (phone, name, college, date joined)
-4. Runs an AI agent in the background to try and find their branch
-5. Updates the sheet with branch + confidence level when found
+## 1. Install the project
 
----
+Install [Node.js](https://nodejs.org/) 22.18 or newer, npm and Git. Open a terminal in the project root.
 
-## Folder Structure
-
-```
-whatsapp-tracker/
-├── index.js          ← Main file. Start here.
-├── sheets.js         ← All Google Sheets logic
-├── agent.js          ← AI branch-finding logic
-├── package.json      ← Lists the libraries this project needs
-├── .env.example      ← Template for your secrets
-├── .env              ← Your actual secrets (you create this)
-└── auth_info/        ← Created automatically after first QR scan
+```sh
+node --version
+npm ci
+npm run check
+npm test
 ```
 
----
+The offline tests use synthetic events. They do not require a sheet, a linked device or an API key.
 
-## Step 1 — Install Node.js
+## 2. Prepare Google Sheets
 
-Node.js is the runtime that executes JavaScript outside a browser.
+1. Create a private [spreadsheet](https://sheets.google.com). Use a dedicated first tab with a simple title such as **Members**.
+2. Paste this tab-separated line into A1. Check that Verified lands in I1.
 
-1. Go to https://nodejs.org
-2. Download the **LTS** version (the left button — "Recommended for most users")
-3. Install it like any normal application
-4. Verify it worked: open a terminal and run:
+   ```text
+   Phone	Name	College	Group	Branch	Confidence	Source	Date Joined	Verified
    ```
-   node --version
-   ```
-   You should see something like `v20.11.0`
 
----
+3. Set column A to Plain text. Keep one continuous table. The tracker writes phone digits without a plus sign. Copy the spreadsheet ID between `/d/` and `/edit` in its URL.
+4. In [Google Cloud Console](https://console.cloud.google.com), select or create a project and enable **Google Sheets API**. Under **IAM & Admin → Service Accounts**, create a service account. It needs access to this sheet. Leave project-wide roles empty.
+5. Under the account's **Keys** tab, create a JSON key if your organization permits it. Store the download privately **outside the project**. Share the sheet with its `client_email` as an Editor.
 
-## Step 2 — Set Up the Project
+## 3. Configure the tracker
 
-Open a terminal, navigate to the project folder, and install dependencies:
-
-```bash
-cd whatsapp-tracker
-npm install
+```sh
+cp -n .env.example .env
+chmod 600 .env
 ```
 
-`npm install` reads `package.json` and downloads all the libraries listed there
-into a folder called `node_modules`. This might take a minute.
+Open `.env` locally and fill in these settings.
 
----
+| Variable | Value |
+| --- | --- |
+| `SHEET_ID` | Spreadsheet ID only |
+| `GOOGLE_SERVICE_ACCOUNT_EMAIL` | Service account's `client_email` |
+| `GOOGLE_PRIVATE_KEY` | Quoted `private_key` value from the JSON file, including the BEGIN and END lines and literal `\n` escapes, without the trailing comma |
+| `ENABLE_ENRICHMENT` | Leave `false` for tracking alone |
+| `ANTHROPIC_API_KEY` | Required only when enrichment is enabled |
+| `ANTHROPIC_MODEL` | Defaults to `claude-sonnet-4-6` |
 
-## Step 3 — Set Up Google Sheets
+Keep the JSON key, `.env`, login QR and `auth_info/` private. Never paste them in logs or commit them. Restrict access to the machine running the tracker.
 
-### 3a. Create the Sheet
+### Optional branch search
 
-1. Go to https://sheets.google.com and create a new spreadsheet
-2. Name it something like "WA Community Members"
-3. In **Row 1**, type these headers exactly (one per cell, A1 through I1):
-   ```
-   Phone | Name | College | Group | Branch | Confidence | Source | Date Joined | Verified
-   ```
-4. Copy the Sheet ID from the URL:
-   ```
-   https://docs.google.com/spreadsheets/d/THIS_IS_YOUR_SHEET_ID/edit
-   ```
+Enable only after obtaining permission for third-party search and approving API costs. Set `ENABLE_ENRICHMENT=true`, supply a key from [Anthropic Console](https://console.anthropic.com/settings/keys) and restart. Choose a model with [web search support](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool).
 
-### 3b. Create a Service Account (How the Bot Logs Into Google)
+The bot sends the contact name and inferred college to Claude. The college is derived from the group subject and may retain parts of it. Queries may reach public search services. The request allows up to three web searches. Blank names, common groups, missing college names and phone-like inputs skip the external search. Enabling this later does not backfill existing rows.
 
-A "service account" is like a bot Google account that your script uses to
-read/write the sheet. It doesn't need a real email or password.
+The tracker accepts a branch only with HIGH or LOW confidence and a URL returned by search. A matching URL cannot establish identity or accuracy. Check the source and confirm with the person before relying on the result.
 
-1. Go to https://console.cloud.google.com
-2. Create a new project (top left dropdown → "New Project")
-3. In the search bar, search for **"Google Sheets API"** and click Enable
-4. Go to **IAM & Admin → Service Accounts**
-5. Click **"Create Service Account"**
-   - Name: `wa-tracker-bot` (or anything)
-   - Click through the rest with defaults
-6. Click on the service account you just created
-7. Go to **Keys tab → Add Key → Create New Key → JSON**
-8. A `credentials.json` file will download
+## 4. Link and test
 
-### 3c. Share the Sheet with the Service Account
+Run `npm start` or `node index.js` in an interactive terminal. Open **Linked Devices → Link a Device** on the phone and scan the QR. Wait for **Connected to WhatsApp!**. The session is stored in `auth_info/`.
 
-1. Open the `credentials.json` file in a text editor
-2. Find the `"client_email"` field — it looks like:
-   `wa-tracker-bot@your-project-123.iam.gserviceaccount.com`
-3. Go back to your Google Sheet
-4. Click **Share** (top right)
-5. Paste that email address and give it **Editor** access
+With permission, use a test group and a consenting participant. Confirm that one new join creates one row and a second join by the same phone leaves the first row unchanged. Only events received while connected are handled. Stop with Ctrl+C.
 
----
+To keep it running after pairing, you can use an existing PM2 installation. Stop the foreground instance first.
 
-## Step 4 — Set Up Your .env File
-
-1. Copy the example file:
-   ```bash
-   cp .env.example .env
-   ```
-2. Open `.env` in a text editor
-3. Fill in the values:
-
-**SHEET_ID**: The ID you copied from the Sheet URL
-
-**GOOGLE_SERVICE_ACCOUNT_EMAIL**: The `client_email` from credentials.json
-
-**GOOGLE_PRIVATE_KEY**: The `private_key` from credentials.json.
-   - Open credentials.json
-   - Find the `"private_key"` field
-   - Copy the entire value (including `-----BEGIN RSA PRIVATE KEY-----` etc.)
-   - Paste it as the value in .env, keeping the quotes
-
-**ANTHROPIC_API_KEY**: 
-   - Go to https://console.anthropic.com/settings/keys
-   - Create a new key
-   - Paste it in
-
----
-
-## Step 5 — Run the Bot
-
-```bash
-node index.js
+```sh
+pm2 start index.js --name wa-tracker --stop-exit-codes 1
+pm2 status
+pm2 logs wa-tracker
+pm2 stop wa-tracker
 ```
 
-The first time you run it:
-- A QR code will appear in your terminal (made of ASCII characters)
-- Open WhatsApp on your phone
-- Go to **Settings → Linked Devices → Link a Device**
-- Point your phone camera at the QR code in the terminal
-- You're connected!
+Run only one instance. Keep the project directory as the working directory. Re-link interactively when needed.
 
-The `auth_info/` folder is now created and stores your session.
-Next time you run it, no QR scan needed.
+## 5. Read and maintain the sheet
 
----
+| Column | Interpretation |
+| --- | --- |
+| Phone | First observed phone number, stored as text |
+| Name | Available contact name or nickname, possibly blank |
+| College | Group subject with student labels and years removed, or Common for general groups |
+| Group | Exact group subject at the first recorded join |
+| Branch | Suggested academic branch, blank if unavailable |
+| Confidence | HIGH or LOW for a suggestion, UNRESOLVED for an inconclusive result, blank if disabled, unnamed, pending or failed |
+| Source | Search result URL for manual review |
+| Date Joined | Date recorded in Asia/Kolkata using the en-IN locale |
+| Verified | ❔ pending review, ✅ confirmed or ❌ rejected manually |
 
-## Step 6 — Keep It Running (Optional but Recommended)
-
-If you close the terminal, the bot stops. To keep it running in the background:
-
-```bash
-npm install -g pm2
-pm2 start index.js --name wa-tracker
-pm2 save
-```
-
-Useful pm2 commands:
-```bash
-pm2 status          # see if it's running
-pm2 logs wa-tracker # see live console output
-pm2 stop wa-tracker # stop it
-pm2 restart wa-tracker # restart it
-```
-
----
-
-## How to Read the Sheet
-
-| Column | Meaning |
-|--------|---------|
-| Phone | Phone number without + (e.g. 919876543210) |
-| Name | WhatsApp display name (may be blank/nickname) |
-| College | Inferred from group name |
-| Group | Exact WhatsApp group name |
-| Branch | Found by AI (may be blank) |
-| Confidence | HIGH / LOW / UNRESOLVED |
-| Source | URL or description of where branch was found |
-| Date Joined | Date they joined the group |
-| Verified | ❔ = unverified, ✅ = manually confirmed |
-
-For LOW confidence entries, manually check the Source URL and change Verified to ✅ or ❌.
-
----
+The tracker updates only E–G and skips rows already marked reviewed or containing a branch. Pause it before rearranging rows. Delete records manually according to the agreed retention period. Leaving a group does not erase a row.
 
 ## Troubleshooting
 
-**"Cannot find module" error**
-→ Run `npm install` again
-
-**QR code not appearing**
-→ Delete the `auth_info/` folder and restart
-
-**Sheet not updating**
-→ Check that the service account email has Editor access on the sheet
-→ Check your SHEET_ID in .env
-
-**AI enrichment not working**
-→ Check your ANTHROPIC_API_KEY in .env
-→ Make sure you have credits at console.anthropic.com
-
-**Bot disconnects frequently**
-→ This is normal on home internet. pm2 auto-restarts it.
+- **No QR** — An existing session may already be linked. For a logged-out session, stop the tracker, check **Linked Devices** and move the stale `auth_info/` directory to a secure location outside the project before pairing again. A replaced session can also mean another instance is running.
+- **Missing rows** — Check the first tab, A1 through I1, spreadsheet ID, API enablement and Editor access. An unmapped linked ID is skipped. If the sheet was unavailable or the append response was lost, inspect the row before manually entering a missing member.
+- **No branch** — Check whether a name and specific college were available. Check the opt-in setting, model, search access and API billing. Search failures leave the basic record intact.
+- **Disconnects** — Temporary closes retry with a delay of one to thirty seconds. A logout or replaced session stops automatic reconnection.
